@@ -6,7 +6,7 @@ use crate::OptionLog;
 pub struct Context {
     pub max_bbox: tiny_skia::IntRect,
     #[cfg_attr(not(feature = "raster-images"), allow(dead_code))]
-    pub images: crate::image::DecodedImages,
+    pub images: std::rc::Rc<crate::image::DecodedImages>,
 }
 
 impl Context {
@@ -87,8 +87,14 @@ fn render_group(
     let inv_rest = rest.invert()?;
 
     let max_bbox = ctx.max_bbox.to_rect().transform(inv_rest)?.round_out()?;
-    let (layer, ibbox) =
-        render_layer(group, &Context { max_bbox }, inv_rest.pre_concat(transform))?;
+    let (layer, ibbox) = render_layer(
+        group,
+        &Context {
+            max_bbox,
+            images: ctx.images.clone(),
+        },
+        inv_rest.pre_concat(transform),
+    )?;
 
     let paint = tiny_skia::Paint {
         shader: tiny_skia::Pattern::new(
