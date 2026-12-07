@@ -5,6 +5,11 @@ use crate::OptionLog;
 
 pub struct Context {
     pub max_bbox: tiny_skia::IntRect,
+    /// The part of the pixmap being drawn on whose pixels can still be
+    /// seen: a layer is only ever as large as its overlap with it (and,
+    /// for a filter, what the filter reads to draw that). `None` to keep
+    /// layers as large as `max_bbox` allows.
+    pub visible: Option<tiny_skia::IntRect>,
     #[cfg_attr(not(feature = "raster-images"), allow(dead_code))]
     pub images: std::rc::Rc<crate::image::DecodedImages>,
 }
@@ -13,6 +18,7 @@ impl Context {
     pub fn new(max_bbox: tiny_skia::IntRect) -> Self {
         Context {
             max_bbox,
+            visible: None,
             images: Default::default(),
         }
     }
@@ -91,6 +97,9 @@ fn render_group(
         group,
         &Context {
             max_bbox,
+            visible: ctx
+                .visible
+                .and_then(|v| v.to_rect().transform(inv_rest)?.round_out()),
             images: ctx.images.clone(),
         },
         inv_rest.pre_concat(transform),
@@ -112,6 +121,59 @@ fn render_group(
     pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, rest, None);
 
     Some(())
+}
+
+/// How far from a pixel the pixels a filter draws it from can be.
+struct Reach {
+    /// In user units, across and down.
+    x: f32,
+    y: f32,
+    /// And this many more pixels, for rounding.
+    pixels: i32,
+}
+
+/// How far the pixels `filters` draw can come from: the sum of what each
+/// primitive reads around a pixel. `None` when a primitive reads further,
+/// or depends on where its region is.
+fn filters_reach(filters: &[std::sync::Arc<usvg::filter::Filter>]) -> Option<Reach> {
+    use usvg::filter::Kind;
+    let mut reach = Reach {
+        x: 0.0,
+        y: 0.0,
+        pixels: 2,
+    };
+    // resvg blurs with five box blurs (`box_blur`), together about 3.9
+    // sigma wide and a few pixels more, each rounded; a small sigma with
+    // an IIR filter whose tail past that is well under a level.
+    const BLUR: f32 = 4.0;
+    const BLUR_PIXELS: i32 = 6;
+    for primitive in filters.iter().flat_map(|f| f.primitives()) {
+        let (dx, dy, px) = match primitive.kind() {
+            Kind::GaussianBlur(b) => (
+                BLUR * b.std_dev_x().get(),
+                BLUR * b.std_dev_y().get(),
+                BLUR_PIXELS,
+            ),
+            Kind::Offset(o) => (o.dx().abs(), o.dy().abs(), 1),
+            Kind::DropShadow(d) => (
+                d.dx().abs() + BLUR * d.std_dev_x().get(),
+                d.dy().abs() + BLUR * d.std_dev_y().get(),
+                BLUR_PIXELS + 1,
+            ),
+            Kind::Morphology(m) => (m.radius_x().get(), m.radius_y().get(), 1),
+            Kind::Blend(_)
+            | Kind::ColorMatrix(_)
+            | Kind::ComponentTransfer(_)
+            | Kind::Composite(_)
+            | Kind::Flood(_)
+            | Kind::Merge(_) => (0.0, 0.0, 0),
+            _ => return None,
+        };
+        reach.x += dx;
+        reach.y += dy;
+        reach.pixels += px;
+    }
+    Some(reach)
 }
 
 /// Renders an isolated group into a new layer, returning it and its position.
@@ -143,13 +205,37 @@ fn render_layer(
         // Make sure our filter region is not bigger than 4x the canvas size.
         // This is required mainly to prevent huge filter regions that would tank the performance.
         // It should not affect the final result in any way.
-        crate::geom::fit_to_rect(bbox, ctx.max_bbox)?
+        let bbox = crate::geom::fit_to_rect(bbox, ctx.max_bbox)?;
+        // Nor bigger than what can be seen, and what the filters read to
+        // draw that, when how far they read is known. Zoomed in on part of
+        // a large shadow, only that part is blurred.
+        match (ctx.visible, filters_reach(group.filters())) {
+            (Some(visible), Some(reach)) => {
+                let ex = (reach.x * transform.sx.hypot(transform.ky)).ceil() as i32 + reach.pixels;
+                let ey = (reach.y * transform.kx.hypot(transform.sy)).ceil() as i32 + reach.pixels;
+                let needed = tiny_skia::IntRect::from_ltrb(
+                    visible.left().saturating_sub(ex),
+                    visible.top().saturating_sub(ey),
+                    visible.right().saturating_add(ex),
+                    visible.bottom().saturating_add(ey),
+                )?;
+                crate::geom::fit_to_rect(bbox, needed)?
+            }
+            _ => bbox,
+        }
     };
 
     // Make sure our layer is not bigger than 4x the canvas size.
     // This is required to prevent huge layers.
     if group.filters().is_empty() {
         ibbox = crate::geom::fit_to_rect(ibbox, ctx.max_bbox)?;
+        // Nor bigger than what can be seen of it: no filter reads the
+        // pixels outside, so they would only be drawn to be dropped. A
+        // group out of sight is not drawn at all. The layer still starts
+        // on a whole pixel, so what is drawn is the same.
+        if let Some(visible) = ctx.visible {
+            ibbox = crate::geom::fit_to_rect(ibbox, visible)?;
+        }
     }
 
     let shift_ts = {
@@ -169,6 +255,15 @@ fn render_layer(
     let mut sub_pixmap = tiny_skia::Pixmap::new(ibbox.width(), ibbox.height())
         .log_none(|| log::warn!("Failed to allocate a group layer for: {:?}.", ibbox))?;
 
+    // Seen through this layer: all of it (a filter reads no further).
+    let ctx = Context {
+        max_bbox: ctx.max_bbox,
+        visible: ctx
+            .visible
+            .and_then(|_| tiny_skia::IntRect::from_xywh(0, 0, ibbox.width(), ibbox.height())),
+        images: ctx.images.clone(),
+    };
+    let ctx = &ctx;
     render_nodes(group, ctx, transform, &mut sub_pixmap.as_mut());
 
     if !group.filters().is_empty() {

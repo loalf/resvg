@@ -20,15 +20,24 @@ use usvg::filter::MorphologyOperator;
 ///
 /// This method will allocate buffers of the image's longest side.
 pub fn apply(operator: MorphologyOperator, rx: f32, ry: f32, src: ImageRefMut) {
+    match operator {
+        MorphologyOperator::Erode => apply_with(rx, ry, src, 255, u8::min),
+        MorphologyOperator::Dilate => apply_with(rx, ry, src, 0, u8::max),
+    }
+}
+
+/// How many columns the pass along the columns takes at once: their pixels
+/// in a row are next to each other in memory, where one column's are not.
+const STRIP: usize = 16;
+
+/// [`apply`] with `pick` (min or max) and the value that never wins.
+#[inline(always)]
+fn apply_with(rx: f32, ry: f32, src: ImageRefMut, none: u8, pick: fn(u8, u8) -> u8) {
     let width_max = src.width - 1;
     let height_max = src.height - 1;
     let rx = (rx.round() as u32).min(width_max) as usize;
     let ry = (ry.round() as u32).min(height_max) as usize;
 
-    let (pick, none): (fn(u8, u8) -> u8, u8) = match operator {
-        MorphologyOperator::Erode => (u8::min, 255),
-        MorphologyOperator::Dilate => (u8::max, 0),
-    };
     let pick4 = |a: RGBA8, b: RGBA8| RGBA8 {
         r: pick(a.r, b.r),
         g: pick(a.g, b.g),
@@ -39,8 +48,7 @@ pub fn apply(operator: MorphologyOperator, rx: f32, ry: f32, src: ImageRefMut) {
 
     let width = src.width as usize;
     let height = src.height as usize;
-    let longest = width.max(height);
-    let mut window = Window::new(longest, rx.max(ry), none);
+    let mut window = Window::new(width.max(height), rx.max(ry), none);
 
     // Along the rows.
     if rx > 0 {
@@ -51,17 +59,25 @@ pub fn apply(operator: MorphologyOperator, rx: f32, ry: f32, src: ImageRefMut) {
         }
     }
 
-    // Along the columns.
+    // Along the columns, a strip of them at a time.
     if ry > 0 {
-        let mut line = vec![none; height];
+        let mut lines = vec![none; STRIP * height];
         let mut out = vec![none; height];
-        for x in 0..width {
-            for (y, p) in line.iter_mut().enumerate() {
-                *p = src.data[y * width + x];
+        for x0 in (0..width).step_by(STRIP) {
+            let n = STRIP.min(width - x0);
+            for (y, row) in src.data.chunks_exact(width).enumerate() {
+                for (c, p) in row[x0..x0 + n].iter().enumerate() {
+                    lines[c * height + y] = *p;
+                }
             }
-            window.run(&line, ry, pick4, &mut out);
-            for (y, p) in out.iter().enumerate() {
-                src.data[y * width + x] = *p;
+            for c in 0..n {
+                window.run(&lines[c * height..(c + 1) * height], ry, pick4, &mut out);
+                lines[c * height..(c + 1) * height].copy_from_slice(&out);
+            }
+            for (y, row) in src.data.chunks_exact_mut(width).enumerate() {
+                for (c, p) in row[x0..x0 + n].iter_mut().enumerate() {
+                    *p = lines[c * height + y];
+                }
             }
         }
     }
@@ -90,6 +106,7 @@ impl Window {
     }
 
     /// `out[i]` = `pick` over `line[i - r ..= i + r]`, clipped to the line.
+    #[inline(always)]
     fn run(
         &mut self,
         line: &[RGBA8],
@@ -130,16 +147,31 @@ mod tests {
     use super::*;
 
     /// The definition: every pixel of the window, tried one by one.
-    fn brute(operator: MorphologyOperator, rx: u32, ry: u32, w: u32, h: u32, data: &[RGBA8]) -> Vec<RGBA8> {
+    fn brute(
+        operator: MorphologyOperator,
+        rx: u32,
+        ry: u32,
+        w: u32,
+        h: u32,
+        data: &[RGBA8],
+    ) -> Vec<RGBA8> {
         let mut out = Vec::with_capacity(data.len());
         for y in 0..h {
             for x in 0..w {
-                let init = if operator == MorphologyOperator::Erode { 255 } else { 0 };
+                let init = if operator == MorphologyOperator::Erode {
+                    255
+                } else {
+                    0
+                };
                 let mut p = RGBA8::new(init, init, init, init);
                 for ty in y.saturating_sub(ry)..=(y + ry).min(h - 1) {
                     for tx in x.saturating_sub(rx)..=(x + rx).min(w - 1) {
                         let q = data[(ty * w + tx) as usize];
-                        let f = if operator == MorphologyOperator::Erode { u8::min } else { u8::max };
+                        let f = if operator == MorphologyOperator::Erode {
+                            u8::min
+                        } else {
+                            u8::max
+                        };
                         p = RGBA8::new(f(p.r, q.r), f(p.g, q.g), f(p.b, q.b), f(p.a, q.a));
                     }
                 }
@@ -159,15 +191,29 @@ mod tests {
             seed ^= seed << 5;
             (seed >> 24) as u8
         };
-        for (w, h) in [(1, 1), (1, 9), (9, 1), (7, 5), (23, 17), (64, 3)] {
-            let data: Vec<RGBA8> = (0..w * h).map(|_| RGBA8::new(next(), next(), next(), next())).collect();
+        for (w, h) in [(1, 1), (1, 9), (9, 1), (7, 5), (23, 17), (64, 3), (37, 40)] {
+            let data: Vec<RGBA8> = (0..w * h)
+                .map(|_| RGBA8::new(next(), next(), next(), next()))
+                .collect();
             for operator in [MorphologyOperator::Erode, MorphologyOperator::Dilate] {
-                for (rx, ry) in [(0.0, 0.0), (1.0, 0.0), (0.0, 2.0), (1.0, 1.0), (3.0, 2.0), (6.4, 9.0), (40.0, 40.0)] {
+                for (rx, ry) in [
+                    (0.0, 0.0),
+                    (1.0, 0.0),
+                    (0.0, 2.0),
+                    (1.0, 1.0),
+                    (3.0, 2.0),
+                    (6.4, 9.0),
+                    (40.0, 40.0),
+                ] {
                     let mut fast = data.clone();
                     apply(operator, rx, ry, ImageRefMut::new(w, h, &mut fast));
                     let rxi = (rx.round() as u32).min(w - 1);
                     let ryi = (ry.round() as u32).min(h - 1);
-                    assert_eq!(fast, brute(operator, rxi, ryi, w, h, &data), "{operator:?} {rx}x{ry} on {w}x{h}");
+                    assert_eq!(
+                        fast,
+                        brute(operator, rxi, ryi, w, h, &data),
+                        "{operator:?} {rx}x{ry} on {w}x{h}"
+                    );
                 }
             }
         }
