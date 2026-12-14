@@ -77,27 +77,20 @@ fn gaussian_channel(data: &mut [u8], d: &BlurData, channel: usize, buf: &mut [f6
 }
 
 fn gaussianiir2d(d: &BlurData, buf: &mut [f64]) {
-    // Filter horizontally along each row.
+    // Filter horizontally along each row. Each step along a row waits for the
+    // one before it, so rows are filtered `ROWS` at a time, to keep the
+    // processor busy with one while it waits for another. Each pixel gets the
+    // same operations in the same order as one row at a time would give it.
     let (lambda_x, dnu_x) = if d.sigma_x > 0.0 {
         let (lambda, dnu) = gen_coefficients(d.sigma_x, d.steps);
-
-        for y in 0..d.height {
-            for _ in 0..d.steps {
-                let idx = d.width * y;
-
-                // Filter rightwards.
-                for x in 1..d.width {
-                    buf[idx + x] += dnu * buf[idx + x - 1];
-                }
-
-                let mut x = d.width - 1;
-
-                // Filter leftwards.
-                while x > 0 {
-                    buf[idx + x - 1] += dnu * buf[idx + x];
-                    x -= 1;
-                }
-            }
+        let mut blocks = buf.chunks_exact_mut(d.width * ROWS);
+        for block in &mut blocks {
+            let mut rows = block.chunks_exact_mut(d.width);
+            let mut rows: [&mut [f64]; ROWS] = core::array::from_fn(|_| rows.next().unwrap());
+            filter_rows(&mut rows, dnu, d.steps);
+        }
+        for row in blocks.into_remainder().chunks_exact_mut(d.width) {
+            filter_rows(&mut [row], dnu, d.steps);
         }
 
         (lambda, dnu)
@@ -105,26 +98,27 @@ fn gaussianiir2d(d: &BlurData, buf: &mut [f64]) {
         (1.0, 1.0)
     };
 
-    // Filter vertically along each column.
+    // Filter vertically along each column. The columns are independent, so
+    // this runs a whole row at a time: each pixel gets the same operations in
+    // the same order as one column at a time would give it, but the rows are
+    // read in order and the inner loop is over contiguous memory.
     let (lambda_y, dnu_y) = if d.sigma_y > 0.0 {
         let (lambda, dnu) = gen_coefficients(d.sigma_y, d.steps);
-        for x in 0..d.width {
-            for _ in 0..d.steps {
-                let idx = x;
-
-                // Filter downwards.
-                let mut y = d.width;
-                while y < buf.len() {
-                    buf[idx + y] += dnu * buf[idx + y - d.width];
-                    y += d.width;
+        let w = d.width;
+        for _ in 0..d.steps {
+            // Filter downwards.
+            for y in 1..d.height {
+                let (above, row) = buf[(y - 1) * w..(y + 1) * w].split_at_mut(w);
+                for (v, a) in row.iter_mut().zip(above.iter()) {
+                    *v += dnu * *a;
                 }
+            }
 
-                y = buf.len() - d.width;
-
-                // Filter upwards.
-                while y > 0 {
-                    buf[idx + y - d.width] += dnu * buf[idx + y];
-                    y -= d.width;
+            // Filter upwards.
+            for y in (1..d.height).rev() {
+                let (above, row) = buf[(y - 1) * w..(y + 1) * w].split_at_mut(w);
+                for (a, v) in above.iter_mut().zip(row.iter()) {
+                    *a += dnu * *v;
                 }
             }
         }
@@ -137,6 +131,29 @@ fn gaussianiir2d(d: &BlurData, buf: &mut [f64]) {
     let post_scale =
         ((dnu_x * dnu_y).sqrt() / (lambda_x * lambda_y).sqrt()).powi(2 * d.steps as i32);
     buf.iter_mut().for_each(|v| *v *= post_scale);
+}
+
+/// How many rows the horizontal pass filters at once.
+const ROWS: usize = 8;
+
+/// Filters rows of the same width rightwards then leftwards, `steps` times.
+fn filter_rows<const N: usize>(rows: &mut [&mut [f64]; N], dnu: f64, steps: usize) {
+    let width = rows[0].len();
+    for _ in 0..steps {
+        // Filter rightwards.
+        for x in 1..width {
+            for row in rows.iter_mut() {
+                row[x] += dnu * row[x - 1];
+            }
+        }
+
+        // Filter leftwards.
+        for x in (1..width).rev() {
+            for row in rows.iter_mut() {
+                row[x - 1] += dnu * row[x];
+            }
+        }
+    }
 }
 
 fn gen_coefficients(sigma: f64, steps: usize) -> (f64, f64) {
