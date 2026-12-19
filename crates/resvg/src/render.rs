@@ -104,6 +104,41 @@ fn render_group(
     Some(())
 }
 
+/// How far from a pixel the pixels a filter draws it from can be, in user units and in pixels.
+/// `None` when a primitive reads further or depends on where its region is.
+fn filters_reach(filters: &[std::sync::Arc<usvg::filter::Filter>]) -> Option<(f32, f32, i32)> {
+    use filtra::types::{EdgeMode, Primitive as P};
+    // A Gaussian is well under a level past 4 sigma. The pixels are for rounding.
+    const SIGMAS: f32 = 4.0;
+    let (mut x, mut y, mut pixels) = (0.0, 0.0, 2);
+    for node in filters.iter().flat_map(|f| f.nodes()) {
+        let (dx, dy, px) = match &node.primitive {
+            P::GaussianBlur(b) if b.edge_mode == EdgeMode::None => {
+                (SIGMAS * b.std_dev_x, SIGMAS * b.std_dev_y, 6)
+            }
+            P::Offset(o) => (o.dx.abs(), o.dy.abs(), 1),
+            P::DropShadow(d) => (
+                d.dx.abs() + SIGMAS * d.std_dev_x,
+                d.dy.abs() + SIGMAS * d.std_dev_y,
+                7,
+            ),
+            P::Morphology(m) => (m.radius_x, m.radius_y, 1),
+            P::Blend(_)
+            | P::ColorMatrix(_)
+            | P::ComponentTransfer(_)
+            | P::Composite(_)
+            | P::Flood(_)
+            | P::Merge(_) => (0.0, 0.0, 0),
+            _ => return None,
+        };
+        // A negative deviation or radius turns its primitive off.
+        x += dx.max(0.0);
+        y += dy.max(0.0);
+        pixels += px;
+    }
+    Some((x, y, pixels))
+}
+
 /// Renders an isolated group into a new layer, returning it and its position.
 fn render_layer(
     group: &usvg::Group,
@@ -133,7 +168,26 @@ fn render_layer(
         // Make sure our filter region is not bigger than 4x the canvas size.
         // This is required mainly to prevent huge filter regions that would tank the performance.
         // It should not affect the final result in any way.
-        crate::geom::fit_to_rect(bbox, ctx.max_bbox)?
+        let bbox = crate::geom::fit_to_rect(bbox, ctx.max_bbox)?;
+        // The filter region is all that a filter draws: out of sight, there is nothing to draw.
+        crate::geom::fit_to_rect(bbox, ctx.needed_bbox)?;
+        // Nor bigger than what contributes to the final image and what the filters read to draw
+        // that: zoomed in on part of a large shadow, only that part is blurred.
+        match filters_reach(group.filters()) {
+            Some((x, y, pixels)) => {
+                let ex = (x * transform.sx.hypot(transform.ky)).ceil() as i32 + pixels;
+                let ey = (y * transform.kx.hypot(transform.sy)).ceil() as i32 + pixels;
+                let n = ctx.needed_bbox;
+                let needed = tiny_skia::IntRect::from_ltrb(
+                    n.left().saturating_sub(ex),
+                    n.top().saturating_sub(ey),
+                    n.right().saturating_add(ex),
+                    n.bottom().saturating_add(ey),
+                )?;
+                crate::geom::fit_to_rect(bbox, needed)?
+            }
+            None => bbox,
+        }
     };
 
     // Without filters, every pixel of the layer only affects the same pixel of the target,
