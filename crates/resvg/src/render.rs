@@ -7,6 +7,8 @@ pub struct Context {
     pub max_bbox: tiny_skia::IntRect,
     /// The part of the target pixmap that contributes to the final image.
     pub needed_bbox: tiny_skia::IntRect,
+    #[cfg_attr(not(feature = "raster-images"), allow(dead_code))]
+    pub images: std::rc::Rc<crate::image::DecodedImages>,
 }
 
 pub fn render_nodes(
@@ -40,7 +42,7 @@ pub fn render_node(
             );
         }
         usvg::Node::Image(image) => {
-            crate::image::render(image, transform, pixmap);
+            crate::image::render(image, ctx, transform, pixmap);
         }
         usvg::Node::Text(text) => {
             render_group(text.flattened(), ctx, transform, pixmap);
@@ -80,6 +82,7 @@ fn render_group(
     let layer_ctx = Context {
         max_bbox: ctx.max_bbox.to_rect().transform(inv_rest)?.round_out()?,
         needed_bbox: ctx.needed_bbox.to_rect().transform(inv_rest)?.round_out()?,
+        images: ctx.images.clone(),
     };
     let (layer, ibbox) = render_layer(group, &layer_ctx, inv_rest.pre_concat(transform))?;
 
@@ -155,6 +158,7 @@ fn render_layer(
     let ctx = &Context {
         max_bbox: ctx.max_bbox.translate(-ibbox.x(), -ibbox.y())?,
         needed_bbox: tiny_skia::IntRect::from_xywh(0, 0, ibbox.width(), ibbox.height())?,
+        images: ctx.images.clone(),
     };
 
     let mut sub_pixmap = tiny_skia::Pixmap::new(ibbox.width(), ibbox.height())

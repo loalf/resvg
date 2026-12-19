@@ -279,6 +279,7 @@ fn render_pattern_pixmap(
     let ctx = Context {
         max_bbox: ctx.max_bbox,
         needed_bbox: tiny_skia::IntRect::from_xywh(0, 0, pixmap.width(), pixmap.height())?,
+        images: ctx.images.clone(),
     };
     crate::render::render_nodes(pattern.root(), &ctx, transform, &mut pixmap.as_mut());
 

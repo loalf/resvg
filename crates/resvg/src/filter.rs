@@ -51,6 +51,7 @@ fn render_image(
     let ctx = crate::render::Context {
         max_bbox: bbox,
         needed_bbox: bbox,
+        images: Default::default(),
     };
 
     crate::render::render_nodes(root, &ctx, ts, &mut target);

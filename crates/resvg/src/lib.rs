@@ -41,6 +41,7 @@ pub fn render(
     let ctx = render::Context {
         max_bbox,
         needed_bbox: tiny_skia::IntRect::from_xywh(0, 0, pixmap.width(), pixmap.height()).unwrap(),
+        images: Default::default(),
     };
     render::render_nodes(tree.root(), &ctx, transform, pixmap);
 }
@@ -69,6 +70,7 @@ pub fn render_node(
     let ctx = render::Context {
         max_bbox,
         needed_bbox: tiny_skia::IntRect::from_xywh(0, 0, pixmap.width(), pixmap.height()).unwrap(),
+        images: Default::default(),
     };
     render::render_node(node, &ctx, transform, pixmap);
 
